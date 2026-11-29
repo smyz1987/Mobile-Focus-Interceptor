@@ -60,7 +60,7 @@ var MFI_PLATFORM_DESKTOP = 'desktop';
 var MFI_FEATURE_DEFINITIONS = [
     {
         id: 'focusGuard',
-        label: '防止键盘频繁弹出',
+        label: '修复输入框跳转与失焦',
         platforms: [MFI_PLATFORM_MOBILE],
         init: initMobileFocusInterceptor,
         initName: 'initMobileFocusInterceptor',
@@ -190,7 +190,7 @@ var MFI_USAGE_HELP_GROUPS = [
     {
         label: '输入与键盘',
         items: [
-            ['防止键盘频繁弹出', '阻止虚拟键盘自动弹出，仅主动点击输入框时允许唤起。'],
+            ['修复输入框跳转与失焦', '拦截代码自动聚焦；主动点击主输入框时恢复焦点与可输入状态，并回正页面偏移。'],
             ['优化长文本粘贴卡顿', '减少通过虚拟键盘粘贴大量文本时的延迟与卡顿。'],
             ['防止浮窗键盘顶起界面', '外部浮窗应用唤起键盘时，ST 主界面不再被顶起。'],
             ['上层输入时锁定底层布局', '在世界书、角色卡等界面中呼出键盘时，锁定底层主界面不被顶起，减少不必要的布局变动与卡顿。'],
@@ -672,10 +672,10 @@ async function openUsageHelpDialog() {
 function createSettingsPanelContent() {
     const container = document.createElement('div');
     container.id = 'mfi-settings';
-    container.className = 'inline-drawer wide100p';
+    container.className = 'inline-drawer wide100p flexFlowColumn';
 
     const header = document.createElement('div');
-    header.className = 'inline-drawer-toggle inline-drawer-header';
+    header.className = 'inline-drawer-toggle inline-drawer-header userSettingsInnerExpandable';
     const title = document.createElement('strong');
     title.textContent = '移动端优化小工具';
     const chevron = document.createElement('div');
@@ -783,7 +783,8 @@ function ensureSettingsPanel() {
         updateSettingsControlsDisabled();
         return true;
     }
-    const host = document.getElementById('extensions_settings');
+    const host = document.getElementById('extensions_settings2')
+        || document.getElementById('extensions_settings');
     if (!host) {
         return false;
     }
@@ -850,23 +851,72 @@ function initMobileFocusInterceptor() {
     window.__mobileFocusInterceptorInstalled__ = true;
 
     var lastTouchTime = 0;
-    var wasTouchOnInput = false;
+    var lastTouchTarget = null;
     var interceptorActive = true;
+    var scrollResetTimer = null;
+
+    function getEditableTarget(target) {
+        if (!(target instanceof Element)) {
+            return null;
+        }
+        const editable = target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])');
+        return editable && editable.isConnected ? editable : null;
+    }
 
     function updateTouchTime(e) {
         lastTouchTime = Date.now();
-        var el = e.target;
-        wasTouchOnInput = (
-            el.tagName === 'INPUT' ||
-            el.tagName === 'TEXTAREA' ||
-            el.tagName === 'SELECT' ||
-            el.isContentEditable
-        );
+        lastTouchTarget = getEditableTarget(e.target);
+        if (lastTouchTarget && lastTouchTarget.id === 'send_textarea') {
+            lastTouchTarget.readOnly = false;
+        }
+    }
+
+    function resetPageScroll() {
+        if (window.scrollX || window.scrollY) {
+            window.scrollTo(0, 0);
+        }
+    }
+
+    function onMainInputFocus() {
+        if (document.activeElement && document.activeElement.id === 'send_textarea') {
+            resetPageScroll();
+            clearTimeout(scrollResetTimer);
+            scrollResetTimer = setTimeout(function () {
+                scrollResetTimer = null;
+                if (document.activeElement && document.activeElement.id === 'send_textarea') {
+                    resetPageScroll();
+                }
+            }, 180);
+        }
+    }
+
+    function recoverMainInputFocus() {
+        const target = lastTouchTarget;
+        if (!interceptorActive
+            || !target
+            || target.id !== 'send_textarea'
+            || !target.isConnected
+            || target.disabled) {
+            return;
+        }
+        target.readOnly = false;
+        if (document.activeElement !== target) {
+            target.focus({ preventScroll: true });
+        }
+        resetPageScroll();
+    }
+
+    function onMainInputClick(e) {
+        if (getEditableTarget(e.target) === document.getElementById('send_textarea')) {
+            setTimeout(recoverMainInputFocus, 0);
+        }
     }
 
     document.addEventListener('touchstart', updateTouchTime, { passive: true, capture: true });
     document.addEventListener('pointerdown', updateTouchTime, { passive: true, capture: true });
     document.addEventListener('mousedown', updateTouchTime, { capture: true });
+    document.addEventListener('click', onMainInputClick, { capture: true });
+    document.addEventListener('focusin', onMainInputFocus, { capture: true });
 
     var originalFocus = HTMLElement.prototype.focus;
     var inputElements = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
@@ -877,7 +927,7 @@ function initMobileFocusInterceptor() {
             return originalFocus.call(this, options);
         }
         var now = Date.now();
-        var isUserInitiated = (now - lastTouchTime) < 500 && wasTouchOnInput;
+        var isUserInitiated = (now - lastTouchTime) < 500 && lastTouchTarget === this;
 
         if (isUserInitiated || !inputElements.has(this.tagName)) {
             return originalFocus.call(this, options);
@@ -898,12 +948,15 @@ function initMobileFocusInterceptor() {
 
     function destroy() {
         interceptorActive = false;
+        clearTimeout(scrollResetTimer);
         if (HTMLElement.prototype.focus === interceptedFocus) {
             HTMLElement.prototype.focus = originalFocus;
         }
         document.removeEventListener('touchstart', updateTouchTime, { capture: true });
         document.removeEventListener('pointerdown', updateTouchTime, { capture: true });
         document.removeEventListener('mousedown', updateTouchTime, { capture: true });
+        document.removeEventListener('click', onMainInputClick, { capture: true });
+        document.removeEventListener('focusin', onMainInputFocus, { capture: true });
         window.__mobileFocusInterceptorInstalled__ = false;
     }
 
@@ -1162,7 +1215,7 @@ function initPastePerformanceFix() {
     function onInputCapture(e) {
         var target = e.target;
         if (!isEditable(target)) return;
-        if (batching) return;
+        if (batching || e.isComposing) return;
 
         // 不同元素，重置 lastValueLength
         if (target !== lastInputTarget) {
@@ -2915,7 +2968,8 @@ function initHotswapCacheOptimization() {
 //
 // 方案：焦点决定键盘归属于谁，窗口尺寸决定为什么界面变小。
 //       宽度/外框变化视为 ST 自身进入分屏或浮窗，解除冻结并重建基线；
-//       页面失焦且宽度稳定、仅高度骤减时，才按外部键盘冻结主布局。
+//       页面失焦且宽度稳定、仅高度骤减时，才按外部键盘冻结主布局；
+//       可见页面仍有活动输入框时归 ST 自己所有，避免误冻主界面。
 //       样式表、事件和状态都只在本模块内管理，异常时 fail-open。
 
 function initExternalKeyboardViewportFix() {
@@ -3140,10 +3194,15 @@ function initExternalKeyboardViewportFix() {
 
         var shrink = baseline.viewportH - measured.viewportH;
         var pageHasFocus = document.hasFocus();
+        var activeElement = document.activeElement;
+        var hasVisibleEditableFocus = document.visibilityState === 'visible'
+            && isEditable(activeElement)
+            && activeElement.isConnected;
 
-        // ST 当前持有系统焦点时，键盘属于 ST；任何冻结都立即解除。
-        if (pageHasFocus) {
-            releaseFreeze(reason + ':st-focused');
+        // 部分手机输入法会让页面暂时失焦，但活动输入框仍属于 ST。
+        // 此时视口缩小是 ST 自己的键盘，不能按外部键盘冻结主布局。
+        if (pageHasFocus || hasVisibleEditableFocus) {
+            releaseFreeze(reason + (hasVisibleEditableFocus ? ':st-editable' : ':st-focused'));
             return;
         }
 
